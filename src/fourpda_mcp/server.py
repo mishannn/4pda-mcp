@@ -20,6 +20,11 @@ server = Server("4pda-mcp")
 
 API_KEY = os.environ.get("FOURPDA_API_KEY", "").strip() or None
 
+_RATE_LIMIT_NOTE = (
+    "\n\nOn rate limit, returns a 'rate_limited' payload with retry_after_seconds "
+    "and retry_at_utc instead of an error — wait that long before calling again."
+)
+
 
 class _BearerAuthMiddleware:
     """ASGI middleware: reject requests whose bearer token is not the env key.
@@ -69,10 +74,8 @@ async def _list_tools(ctx, params):
             description=(
                 "List 4PDA forum categories/subforums. With no forum_id, returns the "
                 "top-level categories (the forum tree roots). With a forum_id, returns "
-                "that forum's subforums and a summary of its topics. IDs are 4PDA forum IDs.\n\n"
-                "On rate limit, returns a 'rate_limited' payload with retry_after_seconds "
-                "and retry_at_utc instead of an error — wait that long before calling again."
-            ),
+                "that forum's subforums and a summary of its topics. IDs are 4PDA forum IDs."
+            ) + _RATE_LIMIT_NOTE,
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -86,15 +89,19 @@ async def _list_tools(ctx, params):
         types.Tool(
             name="list_topics",
             description=(
-                "List topics in a 4PDA forum (lofi version): id, title, reply count, "
-                "is_important (pinned/important topics are prefixed with (!) on the site).\n\n"
-                "On rate limit, returns a 'rate_limited' payload with retry_after_seconds "
-                "and retry_at_utc instead of an error — wait that long before calling again."
-            ),
+                "List topics in a 4PDA forum (lofi version), 150 topics per page. Returns "
+                "forum_id, page, page_count, page_url and topics with id, title, reply count "
+                "and is_important (pinned topics are prefixed with (!) on the site)."
+            ) + _RATE_LIMIT_NOTE,
             inputSchema={
                 "type": "object",
                 "properties": {
                     "forum_id": {"type": "integer", "description": "4PDA forum ID."},
+                    "page": {
+                        "type": "integer",
+                        "description": "1-indexed topic-list page (default 1); 150 topics per page.",
+                        "default": 1,
+                    },
                 },
                 "required": ["forum_id"],
             },
@@ -102,14 +109,14 @@ async def _list_tools(ctx, params):
         types.Tool(
             name="list_posts",
             description=(
-                "List posts on a page of a 4PDA topic (lofi version), with author, date and "
-                "HTML body. Internal links to the full version are rewritten to their lofi "
-                "equivalent where one exists. The pinned header post repeats on every page "
-                "on the site; it is dropped on page >= 2. Pages are 1-indexed; each page has "
-                "20 posts.\n\n"
-                "On rate limit, returns a 'rate_limited' payload with retry_after_seconds "
-                "and retry_at_utc instead of an error — wait that long before calling again."
-            ),
+                "List posts on a page of a 4PDA topic (lofi version). Returns topic_title, "
+                "forum_id, forum_name, page, page_count, page_url and next_page, plus posts "
+                "with author, date, date_iso and HTML body. Internal 4PDA links are rewritten "
+                "to compact refs such as 4pda://post/123, 4pda://topic/123?page=2 and "
+                "4pda://forum/123; pass them to resolve_url. The pinned header post repeats "
+                "on every site page and is dropped on page >= 2. Pages are 1-indexed; each "
+                "page has 20 posts."
+            ) + _RATE_LIMIT_NOTE,
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -121,6 +128,61 @@ async def _list_tools(ctx, params):
                     },
                 },
                 "required": ["topic_id"],
+            },
+        ),
+        types.Tool(
+            name="get_topic",
+            description=(
+                "Get metadata for a 4PDA topic without reading its posts: title, forum, "
+                "page_count, first post author/date, lofi page URL and full URL. Use "
+                "list_posts to read the actual posts."
+            ) + _RATE_LIMIT_NOTE,
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "topic_id": {"type": "integer", "description": "4PDA topic ID."},
+                },
+                "required": ["topic_id"],
+            },
+        ),
+        types.Tool(
+            name="get_post",
+            description=(
+                "Get one 4PDA post by post ID (pid), with topic context and author/date. "
+                "Fetches the full-version findpost page and returns only that post. The "
+                "returned html has internal links rewritten to compact refs such as "
+                "4pda://post/123, 4pda://topic/123?page=2 and 4pda://forum/123; pass them "
+                "to resolve_url. Also returns a plain-text rendering and a links list."
+            ) + _RATE_LIMIT_NOTE,
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "integer",
+                        "description": "4PDA post ID (pid), e.g. from an act=findpost link.",
+                    },
+                },
+                "required": ["post_id"],
+            },
+        ),
+        types.Tool(
+            name="resolve_url",
+            description=(
+                "Resolve a 4PDA URL or internal ref to structured data. Accepts full 4PDA "
+                "URLs (showtopic, showforum, act=findpost, lofi t/f pages, showuser) and "
+                "refs like 4pda://post/123, 4pda://topic/123?page=2 and 4pda://forum/123. "
+                "Post URLs return get_post data, topic URLs return get_topic metadata, and "
+                "forum URLs return the forum page. Use this for links found in post bodies."
+            ) + _RATE_LIMIT_NOTE,
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "4PDA URL or internal 4pda:// ref.",
+                    },
+                },
+                "required": ["url"],
             },
         ),
     ])
@@ -136,11 +198,25 @@ async def _call_tool(ctx, params):
             result = forum.parse_categories() if fid is None else forum.parse_forum(int(fid))
         elif name == "list_topics":
             fid = int(args["forum_id"])
-            result = forum.parse_forum(fid)["topics"]
+            page = int(args.get("page", 1))
+            forum_page = forum.parse_forum(fid, page=page)
+            result = {
+                "forum_id": fid,
+                "page": forum_page["page"],
+                "page_count": forum_page["topic_page_count"],
+                "page_url": forum_page["page_url"],
+                "topics": forum_page["topics"],
+            }
         elif name == "list_posts":
             tid = int(args["topic_id"])
             page = int(args.get("page", 1))
             result = forum.parse_topic(tid, page)
+        elif name == "get_topic":
+            result = forum.parse_topic_info(int(args["topic_id"]))
+        elif name == "get_post":
+            result = forum.parse_post(int(args["post_id"]))
+        elif name == "resolve_url":
+            result = forum.resolve_url(str(args["url"]))
         else:
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"Unknown tool: {name}")],
@@ -163,6 +239,16 @@ async def _call_tool(ctx, params):
                     "Check FOURPDA_PROXY, or unset it to allow direct connections."
                 ),
             )],
+            isError=True,
+        )
+    except (forum.NotFound, ValueError) as exc:
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Invalid request: {exc}")],
+            isError=True,
+        )
+    except RuntimeError as exc:
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Request failed: {exc}")],
             isError=True,
         )
 

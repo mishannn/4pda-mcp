@@ -15,6 +15,10 @@ retry instead of hammering a blocked endpoint.
 Proxy: an optional proxy comes from ``FOURPDA_PROXY`` and is used for every
 upstream request. There is no direct fallback: if the configured proxy is
 unreachable, the request fails.
+
+Links inside post bodies are rewritten to compact internal refs such as
+``4pda://post/123``, ``4pda://topic/123?page=2`` and ``4pda://forum/123``.
+``resolve_url`` accepts those refs as well as ordinary 4PDA URLs.
 """
 from __future__ import annotations
 
@@ -24,7 +28,8 @@ import threading
 import time
 from datetime import datetime, timezone
 from html import unescape
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import impit
 
@@ -34,11 +39,13 @@ FULL_IDX = f"{BASE}/index.php?act=idx"
 
 # Step between lofi topic pages (posts per page).
 PAGE_STEP = 20
+# Step between lofi forum pages (topics per page).
+FORUM_PAGE_STEP = 150
 
 # --- rate limiting -----------------------------------------------------------
 # Cloudflare rate-limits the uncached lofi endpoint. No public quota is
 # published, so we stay conservative: enforce a minimum gap between requests
-# (env FOURPDA_MIN_INTERVAL, default 1.0s) and honour any 429's Retry-After.
+# (env FOURPDA_MIN_INTERVAL, default 2.0s) and honour any 429's Retry-After.
 # Cap the cooldown at one hour so a pathological Retry-After can't freeze the
 # server process indefinitely.
 MIN_INTERVAL = float(os.environ.get("FOURPDA_MIN_INTERVAL", "2.0"))
@@ -110,6 +117,10 @@ class ProxyUnavailable(RuntimeError):
         )
 
 
+class NotFound(Exception):
+    """Raised when a requested 4PDA object cannot be found or parsed."""
+
+
 def rate_limited_until() -> float:
     """Epoch seconds until which requests should not be attempted (0 = free)."""
     return _cooldown_until
@@ -126,7 +137,7 @@ def cooldown_payload(retry_after: int) -> dict:
     }
 
 
-def _q(url: str) -> str:
+def _fetch(url: str) -> impit.Response:
     """Fetch a URL with throttling. Raises RateLimited on HTTP 429.
 
     Enforces a minimum interval between requests and refuses to send while a
@@ -169,54 +180,338 @@ def _q(url: str) -> str:
 
     if r.status_code != 200:
         raise RuntimeError(f"4PDA returned {r.status_code} for {url}")
-    return r.text
+    return r
+
+
+def _q(url: str) -> str:
+    """Fetch a URL with throttling and return its text body."""
+    return _fetch(url).text
 
 
 def _strip(text: str) -> str:
     return unescape(text).strip()
 
 
-# --- link rewriting: push full-version links onto their lofi equivalent ---------
-def rewrite_links(html: str) -> str:
-    """Rewrite full-version links inside post HTML to lofi where possible.
+_DATE_RE = re.compile(r"(\d{2})\.(\d{2})\.(\d{2}),\s*(\d{2}):(\d{2})")
 
-    showforum=X -> lofi ?fX.html ; showtopic=X -> lofi ?tX.html (page 1, drops
-    view= hints which have no lofi equivalent). showuser= / act= left as-is.
+
+def _date_iso(value: str | None) -> str | None:
+    """Convert 4PDA's DD.MM.YY, HH:MM site-local date to a naive ISO string."""
+    if not value:
+        return None
+    m = _DATE_RE.search(value)
+    if not m:
+        return None
+    day, month, year, hour, minute = (int(part) for part in m.groups())
+    return f"20{year:02d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:00"
+
+
+# --- internal refs and link rewriting ------------------------------------------
+_REF_KINDS = ("post", "topic", "forum", "user")
+
+
+def _page_param(query: str) -> int | None:
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key == "page" and value.isdigit():
+            return max(int(value), 1)
+    return None
+
+
+def _ref_uri(ref: dict) -> str:
+    uri = f"4pda://{ref['kind']}/{ref['id']}"
+    page = ref.get("page")
+    if page is not None and page > 1 and ref["kind"] in ("topic", "forum"):
+        uri += f"?page={page}"
+    return uri
+
+
+def _parse_ref(value: str) -> dict | None:
+    """Parse a 4PDA URL or a 4pda:// ref into {kind, id, page?}."""
+    if not isinstance(value, str):
+        return None
+    value = unescape(value).strip()
+    if not value or value.startswith("#"):
+        return None
+    if value.lower().startswith(("mailto:", "javascript:")):
+        return None
+
+    if value.lower().startswith("4pda://"):
+        body = value[len("4pda://"):]
+        kind, _, rest = body.partition("/")
+        kind = kind.lower()
+        if kind not in _REF_KINDS:
+            return None
+        id_part, _, query = rest.partition("?")
+        m = re.search(r"(\d+)", id_part)
+        if not m:
+            return None
+        ref = {"kind": kind, "id": int(m.group(1))}
+        page = _page_param(query)
+        if page is not None:
+            ref["page"] = page
+        return ref
+
+    if value.startswith("//"):
+        value = "https:" + value
+    elif "://" not in value:
+        if value.startswith("/"):
+            value = "https://4pda.to" + value
+        elif value.startswith("?"):
+            value = f"{BASE}/index.php{value}"
+        elif value.startswith(("4pda.to/", "4pda.ru/", "www.4pda.to/", "www.4pda.ru/")):
+            value = "https://" + value
+        else:
+            value = f"{BASE}/{value}"
+
+    parts = urlsplit(value)
+    host = parts.netloc.lower()
+    if host and "4pda.to" not in host and "4pda.ru" not in host:
+        return None
+
+    # Lofi encodes t{id}.html / t{id}-{offset}.html in the query string.
+    raw_query = parts.query
+    m = re.fullmatch(r"t(\d+)(?:-(\d+))?\.html=?", raw_query)
+    if m:
+        ref = {"kind": "topic", "id": int(m.group(1))}
+        if m.group(2):
+            ref["page"] = int(m.group(2)) // PAGE_STEP + 1
+        return ref
+    m = re.fullmatch(r"f(\d+)(?:-(\d+))?\.html=?", raw_query)
+    if m:
+        ref = {"kind": "forum", "id": int(m.group(1))}
+        if m.group(2):
+            ref["page"] = int(m.group(2)) // FORUM_PAGE_STEP + 1
+        return ref
+
+    params = dict(parse_qsl(raw_query, keep_blank_values=True))
+    pid = params.get("pid", "")
+    if params.get("act", "").lower() == "findpost" and pid.isdigit():
+        return {"kind": "post", "id": int(pid)}
+
+    showtopic = params.get("showtopic", "")
+    if showtopic.isdigit():
+        p = params.get("p", "")
+        if p.isdigit():
+            return {"kind": "post", "id": int(p)}
+        ref = {"kind": "topic", "id": int(showtopic)}
+        st = params.get("st", "")
+        if st.isdigit():
+            page = int(st) // PAGE_STEP + 1
+            if page > 1:
+                ref["page"] = page
+        return ref
+
+    showforum = params.get("showforum", "")
+    if showforum.isdigit():
+        ref = {"kind": "forum", "id": int(showforum)}
+        st = params.get("st", "")
+        if st.isdigit():
+            page = int(st) // FORUM_PAGE_STEP + 1
+            if page > 1:
+                ref["page"] = page
+        return ref
+
+    showuser = params.get("showuser", "")
+    if showuser.isdigit():
+        return {"kind": "user", "id": int(showuser)}
+    return None
+
+
+def rewrite_links(html: str) -> str:
+    """Turn internal 4PDA links into compact agent-usable refs.
+
+    Post/topic/forum links become ``4pda://post/N``,
+    ``4pda://topic/N?page=K`` or ``4pda://forum/N``. User links and external
+    links are left as ordinary URLs; relative links are made absolute.
     """
     def fix_href(m: re.Match[str]) -> str:
         quote = m.group(1)
-        url = m.group(2)
-        parts = urlsplit(url)
-        if parts.netloc and "4pda.to" not in parts.netloc:
-            return m.group(0)
-        if "lofiversion" in parts.path:
-            return m.group(0)  # already lofi
-        qs = parse_qsl(parts.query, keep_blank_values=True)
-        if not qs:
-            return m.group(0)
-        out: list[tuple[str, str]] = []
-        rewrote = False
-        for k, v in qs:
-            if k == "showforum":
-                rewrote = True
-                out = [("f" + v + ".html", "")]  # lofi uses f{N}.html pseudo-path
-                break
-            if k == "showtopic":
-                rewrote = True
-                out = [("t" + v + ".html", "")]
-                break
-            out.append((k, v))
-        if not rewrote:
-            return m.group(0)
-        # Build a lofi URL: path = lofiversion/index.php, query = "fN.html" / "tN.html"
-        new_query = out[0][0]
-        # preserve extra params after the first lofi token (rare)
-        for k, v in out[1:]:
-            new_query += "&" + urlencode([(k, v)])
-        new = urlunsplit(("https", "4pda.to", "/forum/lofiversion/index.php", new_query, ""))
-        return f'href={quote}{new}{quote}'
+        raw = m.group(2)
+        ref = _parse_ref(raw)
+        if ref is not None and ref["kind"] in ("post", "topic", "forum"):
+            return f"href={quote}{_ref_uri(ref)}{quote}"
+        url = unescape(raw)
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url.startswith("/"):
+            url = "https://4pda.to" + url
+        if url != raw:
+            return f"href={quote}{url}{quote}"
+        return m.group(0)
 
     return re.sub(r'href=(["\'])([^"\']+)\1', fix_href, html)
+
+
+def _extract_links(html: str) -> list[dict]:
+    """Collect unique internal refs from already-rewritten post HTML."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for m in re.finditer(
+        r'<a\b[^>]*\bhref=(["\'])(.*?)\1[^>]*>(.*?)</a>',
+        html,
+        re.S | re.I,
+    ):
+        ref = _parse_ref(m.group(2))
+        if ref is None or ref["kind"] not in ("post", "topic", "forum"):
+            continue
+        uri = _ref_uri(ref)
+        if uri in seen:
+            continue
+        seen.add(uri)
+        text = _strip(re.sub(r"<[^>]+>", " ", m.group(3)))
+        text = re.sub(r"\s+", " ", text).strip()
+        item = {"kind": ref["kind"], "id": ref["id"], "ref": uri}
+        if ref.get("page") is not None:
+            item["page"] = ref["page"]
+        if text:
+            item["text"] = text
+        out.append(item)
+    return out
+
+
+class _TextExtractor(HTMLParser):
+    _BLOCK_TAGS = {
+        "p", "div", "br", "li", "tr", "table", "thead", "tbody",
+        "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+        self._links: list[list] = []
+
+    def _emit(self, text: str) -> None:
+        if self._links:
+            self._links[-1][1].append(text)
+        else:
+            self.parts.append(text)
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in ("script", "style"):
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "br":
+            self._emit("\n")
+        elif tag == "li":
+            self._emit("\n- ")
+        elif tag in self._BLOCK_TAGS:
+            self._emit("\n")
+        elif tag == "a":
+            self._links.append([dict(attrs).get("href"), []])
+        elif tag == "img":
+            alt = dict(attrs).get("alt")
+            if alt and alt not in ("Прикрепленное изображение", "Изображение"):
+                self._emit(f"[{alt}]")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag.lower() in ("br", "img"):
+            self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in ("script", "style"):
+            self._skip = max(0, self._skip - 1)
+            return
+        if self._skip:
+            return
+        if tag == "a" and self._links:
+            href, chunks = self._links.pop()
+            text = "".join(chunks).strip()
+            self.parts.append(text)
+            if href:
+                if text and text != href:
+                    self.parts.append(f" ({href})")
+                elif not text:
+                    self.parts.append(href)
+        elif tag in self._BLOCK_TAGS:
+            self._emit("\n")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self._emit(data)
+
+
+def html_to_text(html: str) -> str:
+    """Render post HTML as readable text while preserving link targets."""
+    parser = _TextExtractor()
+    parser.feed(html)
+    parser.close()
+    text = "".join(parser.parts).replace("\xa0", " ")
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+_DIV_TAG_RE = re.compile(
+    r'<div\b(?:[^>"\']|"[^"]*"|\'[^\']*\')*>|</div\s*>',
+    re.I,
+)
+
+
+def _extract_div_inner(html: str, class_name: str) -> str | None:
+    """Return the inner HTML of the first div whose class contains class_name."""
+    start_re = re.compile(
+        r'<div\b[^>]*\bclass=(["\'])[^"\']*\b'
+        + re.escape(class_name)
+        + r'\b[^"\']*\1[^>]*>',
+        re.I,
+    )
+    start = start_re.search(html)
+    if not start:
+        return None
+    depth = 0
+    for tag in _DIV_TAG_RE.finditer(html, start.start()):
+        if tag.group(0).lower().startswith("</div"):
+            depth -= 1
+            if depth == 0:
+                return html[start.end():tag.start()]
+        else:
+            depth += 1
+    return None
+
+
+# --- topic metadata -------------------------------------------------------------
+def _topic_title(html: str) -> str | None:
+    m = re.search(r"<title>(.*?)</title>", html, re.S | re.I)
+    if not m:
+        return None
+    title = _strip(m.group(1))
+    title = re.sub(r"\s*-\s*4PDA\s*$", "", title, flags=re.I).strip()
+    return title or None
+
+
+def _topic_forum(html: str) -> tuple[int | None, str | None]:
+    head = html.split('<div id="ipbcontent">', 1)[0]
+    matches = re.findall(
+        r'href="https://4pda\.to/forum/lofiversion/index\.php\?f(\d+)\.html"'
+        r'[^>]*>([^<]+)</a>',
+        head,
+    )
+    if not matches:
+        return None, None
+    forum_id, name = matches[-1]
+    return int(forum_id), _strip(name)
+
+
+def _topic_page_count(html: str, topic_id: int) -> int:
+    head = html.split('<div id="ipbcontent">', 1)[0]
+    offsets = {int(x) for x in re.findall(r"\?t%d-(\d+)\.html" % topic_id, head)}
+    max_off = max(offsets) if offsets else 0
+    return max_off // PAGE_STEP + 1 if max_off else 1
+
+
+def _topic_url(topic_id: int, page: int = 1) -> str:
+    offset = 0 if page <= 1 else (page - 1) * PAGE_STEP
+    return (
+        f"{LOFI}?t{topic_id}.html="
+        if offset == 0
+        else f"{LOFI}?t{topic_id}-{offset}.html"
+    )
 
 
 # --- parsers -------------------------------------------------------------------
@@ -238,9 +533,17 @@ def parse_categories() -> list[dict]:
     return out
 
 
-def parse_forum(forum_id: int) -> dict:
+def parse_forum(forum_id: int, page: int = 1) -> dict:
     """A lofi forum page: subforums (flat) + topics (flat)."""
-    html = _q(f"{LOFI}?f{forum_id}.html=")
+    page = max(int(page), 1)
+    offset = 0 if page == 1 else (page - 1) * FORUM_PAGE_STEP
+    url = (
+        f"{LOFI}?f{forum_id}.html="
+        if offset == 0
+        else f"{LOFI}?f{forum_id}-{offset}.html"
+    )
+    html = _q(url)
+
     # subforums: forumwrap > li > a.f{N}.html (+ optional span.desc count)
     subforums: list[dict] = []
     for m in re.finditer(
@@ -277,20 +580,25 @@ def parse_forum(forum_id: int) -> dict:
                 "is_important": "(!)" in li,
             })
 
-    # pagination of the topic list (rare); lofi shows offset links f{N}-{st}.html
-    pages = set(re.findall(r'\?f%d-(\d+)\.html' % forum_id, html))
+    # Forum pages advance in steps of 150 topics: f{N}-{offset}.html.
+    offsets = {int(x) for x in re.findall(r"\?f%d-(\d+)\.html" % forum_id, html)}
+    max_off = max(offsets) if offsets else 0
+    page_count = max_off // FORUM_PAGE_STEP + 1 if max_off else 1
+
     return {
         "forum_id": forum_id,
+        "page": page,
+        "page_url": url,
         "subforums": subforums,
         "topics": topics,
-        "topic_page_count": len(pages) + 1 if pages else 1,
+        "topic_page_count": page_count,
     }
 
 
 def parse_topic(topic_id: int, page: int = 1) -> dict:
     """A lofi topic page: posts + pagination. Drops the pinned header on page>=2."""
-    offset = 0 if page <= 1 else (page - 1) * PAGE_STEP
-    url = f"{LOFI}?t{topic_id}.html=" if offset == 0 else f"{LOFI}?t{topic_id}-{offset}.html"
+    page = max(int(page), 1)
+    url = _topic_url(topic_id, page)
     html = _q(url)
 
     # Split on the post delimiter; each chunk holds one posttopbar+postcontent pair.
@@ -299,28 +607,172 @@ def parse_topic(topic_id: int, page: int = 1) -> dict:
     for ch in chunks:
         author = re.search(r'class="postname">([^<]+)</div>', ch)
         date = re.search(r'class="postdate">([^<]+)</div>', ch)
-        # postcontent div closes with </div></div> (inner wrapper + content)
-        content = re.search(r'<div class="postcontent">(.*?)</div>\s*</div>', ch, re.S)
-        if not (author and content):
+        content = _extract_div_inner(ch, "postcontent")
+        if not (author and content is not None):
             continue
+        date_text = _strip(date.group(1)) if date else None
         posts.append({
             "author": _strip(author.group(1)),
-            "date": _strip(date.group(1)) if date else None,
-            "html": rewrite_links(content.group(1)).strip(),
+            "date": date_text,
+            "date_iso": _date_iso(date_text),
+            "html": rewrite_links(content).strip(),
         })
 
     # The pinned header (first post of the topic) repeats on every page; drop it on page>=2.
     if page >= 2 and posts:
         posts = posts[1:]
 
-    # total pages: page-nav links use t{topic_id}-{offset}.html, offset = posts per page
-    offsets = {int(x) for x in re.findall(r'\?t%d-(\d+)\.html' % topic_id, html)}
-    max_off = max(offsets) if offsets else 0
-    page_count = max_off // PAGE_STEP + 1 if max_off else 1
-
+    page_count = _topic_page_count(html, topic_id)
+    forum_id, forum_name = _topic_forum(html)
     return {
         "topic_id": topic_id,
+        "topic_title": _topic_title(html),
+        "forum_id": forum_id,
+        "forum_name": forum_name,
         "page": page,
         "page_count": page_count,
+        "page_url": url,
+        "next_page": page + 1 if page < page_count else None,
         "posts": posts,
     }
+
+
+def parse_topic_info(topic_id: int) -> dict:
+    """Topic metadata without returning the posts themselves."""
+    topic = parse_topic(topic_id, 1)
+    if topic["topic_title"] is None or not topic["posts"]:
+        raise NotFound(f"Topic {topic_id} not found")
+    first = topic["posts"][0]
+    return {
+        "topic_id": topic_id,
+        "title": topic["topic_title"],
+        "forum_id": topic["forum_id"],
+        "forum_name": topic["forum_name"],
+        "page_count": topic["page_count"],
+        "page_url": topic["page_url"],
+        "url": f"{BASE}/index.php?showtopic={topic_id}",
+        "first_post": {
+            "author": first.get("author"),
+            "date": first.get("date"),
+            "date_iso": first.get("date_iso"),
+        },
+    }
+
+
+def parse_post(post_id: int) -> dict:
+    """One post from the full version, resolved via act=findpost."""
+    url = f"{BASE}/index.php?act=findpost&pid={post_id}"
+    response = _fetch(url)
+    html = response.text
+
+    final = dict(parse_qsl(urlsplit(response.url).query, keep_blank_values=True))
+    topic_id = (
+        int(final["showtopic"]) if final.get("showtopic", "").isdigit() else None
+    )
+    if topic_id is None:
+        m = re.search(r"showtopic=(\d+)", html)
+        topic_id = int(m.group(1)) if m else None
+    page = 1
+    if final.get("st", "").isdigit():
+        page = int(final["st"]) // PAGE_STEP + 1
+
+    post_starts = list(re.finditer(
+        r'<div\b[^>]*\bdata-post=["\']?(\d+)["\']?[^>]*>',
+        html,
+        re.I,
+    ))
+    block = None
+    for i, match in enumerate(post_starts):
+        if int(match.group(1)) != post_id:
+            continue
+        end = post_starts[i + 1].start() if i + 1 < len(post_starts) else len(html)
+        block = html[match.start():end]
+        break
+    if block is None:
+        raise NotFound(f"Post {post_id} not found")
+
+    body = _extract_div_inner(block, "post_body")
+    if body is None:
+        raise NotFound(f"Post {post_id} has no readable body")
+    body = rewrite_links(body)
+
+    date_text = None
+    post_number = None
+    date_match = re.search(r'<span class="post_date">(.*?)</span>', block, re.S)
+    if date_match:
+        date_text = _strip(re.sub(r"<[^>]+>", " ", date_match.group(1)))
+        date_text = re.split(r"\s*\|\s*", date_text)[0].strip() or None
+        number_match = re.search(r"#(\d+)", date_match.group(1))
+        if number_match:
+            post_number = int(number_match.group(1))
+
+    author = None
+    author_id = None
+    nick_match = re.search(
+        r'class="post_nick".*?href="[^"]*showuser=(\d+)"[^>]*>([^<]+)',
+        block,
+        re.S,
+    )
+    if nick_match:
+        author_id = int(nick_match.group(1))
+        author = _strip(nick_match.group(2))
+    else:
+        nick = re.search(r'<span class="post_nick">(.*?)</span>', block, re.S)
+        if nick:
+            author = _strip(re.sub(r"<[^>]+>", " ", nick.group(1)))
+            author = re.sub(r"\s+", " ", author).strip() or None
+
+    permalink = (
+        f"{BASE}/index.php?showtopic={topic_id}&view=findpost&p={post_id}"
+        if topic_id is not None
+        else url
+    )
+    return {
+        "post_id": post_id,
+        "topic_id": topic_id,
+        "topic_title": _topic_title(html),
+        "page": page,
+        "post_number": post_number,
+        "author": author,
+        "author_id": author_id,
+        "date": date_text,
+        "date_iso": _date_iso(date_text),
+        "url": permalink,
+        "html": body.strip(),
+        "text": html_to_text(body),
+        "links": _extract_links(body),
+    }
+
+
+def resolve_url(value: str) -> dict:
+    """Resolve a 4PDA URL or 4pda:// ref to structured data."""
+    ref = _parse_ref(value)
+    if ref is None:
+        raise ValueError(f"Unsupported 4PDA URL or ref: {value}")
+
+    kind = ref["kind"]
+    if kind == "post":
+        result = parse_post(ref["id"])
+        result["type"] = "post"
+        return result
+    if kind == "topic":
+        result = parse_topic_info(ref["id"])
+        result["type"] = "topic"
+        if ref.get("page") is not None:
+            result["requested_page"] = ref["page"]
+            if ref["page"] > 1:
+                result["page_url"] = _topic_url(ref["id"], ref["page"])
+        return result
+    if kind == "forum":
+        page = ref.get("page", 1)
+        result = parse_forum(ref["id"], page=page)
+        result["type"] = "forum"
+        result["page_count"] = result["topic_page_count"]
+        return result
+    if kind == "user":
+        return {
+            "type": "user",
+            "user_id": ref["id"],
+            "url": f"{BASE}/index.php?showuser={ref['id']}",
+        }
+    raise ValueError(f"Unsupported 4PDA URL or ref: {value}")
