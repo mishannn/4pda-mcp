@@ -152,6 +152,19 @@ async def _call_tool(ctx, params):
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))],
         )
+    except forum.ProxyUnavailable as exc:
+        # A proxy is configured but unreachable; never fall back to a direct request.
+        return types.CallToolResult(
+            content=[types.TextContent(
+                type="text",
+                text=(
+                    f"Proxy unavailable: {forum.redact_proxy(exc.proxy)} "
+                    f"({type(exc.cause).__name__}). The request was not sent to 4PDA. "
+                    "Check FOURPDA_PROXY, or unset it to allow direct connections."
+                ),
+            )],
+            isError=True,
+        )
 
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=json.dumps(result, ensure_ascii=False, indent=2))],

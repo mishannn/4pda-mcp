@@ -47,14 +47,42 @@ clear Cloudflare.
 
 ### Environment variables
 
-| Variable              | Default | Meaning                                                                 |
-| --------------------- | ------- | ----------------------------------------------------------------------- |
-| `FOURPDA_MIN_INTERVAL`| `2.0`   | Minimum seconds between upstream 4PDA requests (proactive throttle).   |
-| `FOURPDA_API_KEY`     | unset   | When set, HTTP requests must carry `Authorization: Bearer <key>`.      |
+| Variable                 | Default | Meaning                                                                 |
+| ------------------------ | ------- | ----------------------------------------------------------------------- |
+| `FOURPDA_MIN_INTERVAL`   | `2.0`   | Minimum seconds between upstream 4PDA requests (proactive throttle).   |
+| `FOURPDA_API_KEY`        | unset   | When set, HTTP requests must carry `Authorization: Bearer <key>`.      |
+| `FOURPDA_PROXY`          | unset   | Proxy URL (`http://`, `https://` or `socks5://`) for all upstream requests. |
 
 `FOURPDA_API_KEY` applies only to `--http` mode (stdio has no headers and is
 trusted). Without it the HTTP endpoint accepts unauthenticated requests.
 Wrong or missing token → `401` with `WWW-Authenticate: Bearer realm="4pda-mcp"`.
+
+### Proxy
+
+Set `FOURPDA_PROXY` to route every upstream request through a proxy (credentials
+may be embedded in the URL):
+
+```bash
+FOURPDA_PROXY=socks5://user:password@127.0.0.1:1080 4pda-mcp
+```
+
+For a local (stdio) MCP server, set the same variable in the client's server
+config:
+
+```json
+{
+  "mcpServers": {
+    "4pda": {
+      "command": "4pda-mcp",
+      "env": { "FOURPDA_PROXY": "socks5://127.0.0.1:1080" }
+    }
+  }
+}
+```
+
+When a proxy is configured, all requests go through it. There is no per-call
+override and no direct fallback: if the proxy is unreachable, the tool call
+fails.
 
 Client config example (streamable HTTP + bearer):
 

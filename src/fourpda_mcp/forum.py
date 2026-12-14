@@ -11,6 +11,10 @@ throttle on top so we rarely hit 429: a minimum interval between requests and a
 process-wide cooldown recorded from any 429 we do see. A 429 is *not* raised;
 the tool returns a structured ``rate_limited`` payload so the agent can wait and
 retry instead of hammering a blocked endpoint.
+
+Proxy: an optional proxy comes from ``FOURPDA_PROXY`` and is used for every
+upstream request. There is no direct fallback: if the configured proxy is
+unreachable, the request fails.
 """
 from __future__ import annotations
 
@@ -40,16 +44,48 @@ PAGE_STEP = 20
 MIN_INTERVAL = float(os.environ.get("FOURPDA_MIN_INTERVAL", "2.0"))
 MAX_COOLDOWN = 3600  # seconds; cap a hostile/anomalous Retry-After
 
+# --- proxy -------------------------------------------------------------------
+# FOURPDA_PROXY is used for every upstream request when set. There is no
+# per-call override and no direct fallback: if the proxy is unreachable the
+# request fails.
+PROXY = os.environ.get("FOURPDA_PROXY", "").strip() or None
+
+# Transport errors that mean the configured proxy could not be reached or
+# stopped responding. A response from the upstream itself is handled separately.
+PROXY_ERRORS = (impit.ProxyError, impit.ConnectError, impit.TimeoutException)
+
 _client: impit.Client | None = None
 _lock = threading.Lock()
 _last_request_ts: float = 0.0
 _cooldown_until: float = 0.0  # epoch seconds; 0 = no active cooldown
 
 
+def redact_proxy(proxy: str) -> str:
+    """Hide credentials embedded in a proxy URL before showing it to users."""
+    try:
+        candidate = proxy if "://" in proxy else "//" + proxy
+        parts = urlsplit(candidate)
+        if parts.username is None and parts.password is None:
+            return proxy
+        host = parts.hostname or ""
+        if parts.port is not None:
+            host = f"{host}:{parts.port}"
+        return urlunsplit(
+            (parts.scheme, f"***@{host}", parts.path, parts.query, parts.fragment)
+        )
+    except ValueError:
+        return "<invalid proxy URL>"
+
+
 def client() -> impit.Client:
     global _client
     if _client is None:
-        _client = impit.Client(browser="chrome", follow_redirects=True, timeout=45)
+        _client = impit.Client(
+            browser="chrome",
+            follow_redirects=True,
+            timeout=45,
+            proxy=PROXY,
+        )
     return _client
 
 
@@ -60,6 +96,18 @@ class RateLimited(Exception):
         self.retry_after = retry_after
         self.url = url
         super().__init__(f"4PDA rate-limited; retry in {retry_after}s")
+
+
+class ProxyUnavailable(RuntimeError):
+    """Raised when the configured proxy is unreachable."""
+
+    def __init__(self, proxy: str, url: str, cause: BaseException):
+        self.proxy = proxy
+        self.url = url
+        self.cause = cause
+        super().__init__(
+            f"proxy {redact_proxy(proxy)} unreachable for {url}: {cause}"
+        )
 
 
 def rate_limited_until() -> float:
@@ -84,6 +132,9 @@ def _q(url: str) -> str:
     Enforces a minimum interval between requests and refuses to send while a
     429 cooldown is active (returning the cached cooldown as a RateLimited so
     the caller surfaces it without burning a request).
+
+    When FOURPDA_PROXY is set, every request goes through that proxy. There is
+    no direct fallback: proxy transport errors are raised as ProxyUnavailable.
     """
     global _last_request_ts, _cooldown_until
     with _lock:
@@ -98,7 +149,12 @@ def _q(url: str) -> str:
             time.sleep(wait)
         _last_request_ts = time.time()
 
-    r = client().get(url)
+    try:
+        r = client().get(url)
+    except PROXY_ERRORS as exc:
+        if PROXY is None:
+            raise
+        raise ProxyUnavailable(PROXY, url, exc) from exc
 
     if r.status_code == 429:
         # Retry-After is authoritative; default to a sane fallback if absent.
